@@ -1,0 +1,931 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Retro Tumble - Free HTML5 Game</title>
+  <meta name="description" content="Play Retro Tumble - Swipe to spin the arena 90 degrees and catch cascading pixel gems before they vanish off-screen.">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <meta name="theme-color" content="#0a0a1a">
+  <!-- Open Graph -->
+  <meta property="og:title" content="Retro Tumble - Free HTML5 Game">
+  <meta property="og:description" content="Spin the arena to catch pixel gems in matching color buckets. How long can you last?">
+  <meta property="og:type" content="website">
+  <meta property="og:image" content="https://balinti.github.io/retro-tumble/og.png">
+  <meta property="og:url" content="https://balinti.github.io/retro-tumble/">
+  <!-- Twitter -->
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Retro Tumble - Free HTML5 Game">
+  <meta name="twitter:description" content="Spin the arena to catch pixel gems in matching color buckets!">
+  <meta name="twitter:image" content="https://balinti.github.io/retro-tumble/og.png">
+  <!-- AdSense -->
+  <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-4099346100621490" crossorigin="anonymous"></script>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body {
+      width: 100%; height: 100%;
+      background: #0a0a1a;
+      display: flex; align-items: center; justify-content: center;
+      overflow: hidden;
+      font-family: 'Courier New', monospace;
+      touch-action: none;
+    }
+    #game-wrap {
+      position: relative;
+      width: 100%;
+      max-width: 420px;
+      height: 100vh;
+      max-height: 750px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    #gameCanvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      cursor: pointer;
+    }
+    #share-btn {
+      display: none;
+      position: absolute;
+      bottom: 80px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: linear-gradient(135deg, #7c3aed, #a855f7);
+      color: #fff;
+      border: none;
+      border-radius: 24px;
+      padding: 12px 32px;
+      font-family: 'Courier New', monospace;
+      font-size: 14px;
+      font-weight: bold;
+      letter-spacing: 1px;
+      cursor: pointer;
+      z-index: 10;
+    }
+    #share-btn:active { transform: translateX(-50%) scale(0.96); }
+  </style>
+</head>
+<body>
+<div id="game-wrap">
+  <canvas id="gameCanvas"></canvas>
+  <button id="share-btn">⬆ SHARE SCORE</button>
+</div>
+<script>
+(function() {
+  const canvas = document.getElementById('gameCanvas');
+  const ctx = canvas.getContext('2d');
+  const shareBtn = document.getElementById('share-btn');
+  const wrap = document.getElementById('game-wrap');
+
+  // ── DPR scaling ──────────────────────────────────────────────────
+  const DPR = window.devicePixelRatio || 1;
+  let W, H;
+  function resize() {
+    const rect = wrap.getBoundingClientRect();
+    W = rect.width;
+    H = rect.height;
+    canvas.width = W * DPR;
+    canvas.height = H * DPR;
+    canvas.style.width = W + 'px';
+    canvas.style.height = H + 'px';
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  }
+  resize();
+  window.addEventListener('resize', () => { resize(); });
+
+  // ── Constants ─────────────────────────────────────────────────────
+  const COLORS = [
+    { h: 0,   label: 'RED'    },
+    { h: 120, label: 'GREEN'  },
+    { h: 200, label: 'BLUE'   },
+    { h: 45,  label: 'GOLD'   },
+  ];
+  const BUCKET_COUNT = 4;
+  const LIVES_MAX = 3;
+  const ARENA_FRAC = 0.62; // fraction of min(W,H)
+  const GEM_SIZE = 18;
+  const ROTATION_DUR = 200; // ms for spin animation
+
+  // ── State ─────────────────────────────────────────────────────────
+  let state = 'start';
+  let score, best, lives, combo, hueShift;
+  let gems, particles, floaters, toasts;
+  let arenaAngle, targetAngle, spinStart, isSpinning;
+  let bucketOffset; // which COLORS index is currently at the "bottom" (catch zone)
+  let spawnTimer, spawnInterval;
+  let shakeTime, shakeAmt;
+  let glowTime;
+  let lastTime;
+  let milestones;
+  let targetScore; // for challenge URL
+
+  const urlParams = new URLSearchParams(location.search);
+  const challengeTarget = parseInt(urlParams.get('target')) || 0;
+
+  function loadBest() {
+    return parseInt(localStorage.getItem('retro-tumble-best') || '0');
+  }
+  function saveBest(v) {
+    localStorage.setItem('retro-tumble-best', v);
+  }
+
+  // ── Init / Reset ──────────────────────────────────────────────────
+  function initGame() {
+    score = 0;
+    lives = LIVES_MAX;
+    combo = 0;
+    hueShift = 0;
+    gems = [];
+    particles = [];
+    floaters = [];
+    toasts = [];
+    arenaAngle = 0;
+    targetAngle = 0;
+    spinStart = 0;
+    isSpinning = false;
+    bucketOffset = 0; // color index at bottom
+    spawnTimer = 0;
+    spawnInterval = 2200;
+    shakeTime = 0;
+    shakeAmt = 0;
+    glowTime = 0;
+    milestones = new Set();
+    best = loadBest();
+  }
+
+  // ── Arena geometry ────────────────────────────────────────────────
+  function arenaSize() {
+    return Math.min(W, H) * ARENA_FRAC;
+  }
+  function arenaCenter() {
+    return { x: W / 2, y: H / 2 };
+  }
+
+  // Bucket walls: bottom wall = bucketOffset
+  // Walls are indexed 0(bottom),1(left),2(top),3(right) in screen space
+  // As arena rotates, the color displayed at each wall shifts
+  function wallColor(wallIndex) {
+    // wallIndex 0=bottom,1=left,2=top,3=right (screen)
+    const idx = ((bucketOffset - wallIndex) % 4 + 4) % 4;
+    return COLORS[idx];
+  }
+
+  // ── Spawn gem ─────────────────────────────────────────────────────
+  function spawnGem(xOffset) {
+    const sz = arenaSize();
+    const { x: cx, y: cy } = arenaCenter();
+    const colorIdx = Math.floor(Math.random() * COLORS.length);
+    // Gem falls from top of arena interior
+    const gemX = cx + (xOffset !== undefined ? xOffset : (Math.random() * (sz * 0.6) - sz * 0.3));
+    const gemY = cy - sz / 2 + GEM_SIZE;
+    gems.push({
+      x: gemX, y: gemY,
+      colorIdx,
+      speed: getGemSpeed(),
+      alive: true,
+      pulse: 0,
+    });
+  }
+
+  function getGemSpeed() {
+    const base = 140;
+    const ramp = Math.min(score / 100, 1);
+    const fast = base + ramp * 260;
+    return fast + Math.random() * 30;
+  }
+
+  // ── Spin ──────────────────────────────────────────────────────────
+  function triggerSpin() {
+    if (isSpinning) return;
+    isSpinning = true;
+    spinStart = performance.now();
+    targetAngle += Math.PI / 2;
+    // advance bucket offset
+    bucketOffset = (bucketOffset + 1) % 4;
+  }
+
+  // ── Particle helpers ──────────────────────────────────────────────
+  function burst(x, y, hue, count) {
+    for (let i = 0; i < count; i++) {
+      const angle = Math.random() * Math.PI * 2;
+      const spd = 80 + Math.random() * 160;
+      particles.push({
+        x, y,
+        vx: Math.cos(angle) * spd,
+        vy: Math.sin(angle) * spd,
+        life: 1, decay: 0.022 + Math.random() * 0.018,
+        size: 3 + Math.random() * 5,
+        hue, sat: 80 + Math.random() * 20, lit: 55 + Math.random() * 20,
+      });
+    }
+  }
+
+  function floatLabel(x, y, text, hue) {
+    floaters.push({ x, y, text, hue, life: 1, decay: 0.018, vy: -1.2 });
+  }
+
+  function addToast(msg) {
+    toasts.push({ msg, life: 1, decay: 0.012 });
+  }
+
+  // ── Game logic ────────────────────────────────────────────────────
+  function loseLife(x, y) {
+    lives--;
+    shakeTime = 400;
+    shakeAmt = 10;
+    burst(x, y, 0, 18);
+    if (lives <= 0) {
+      endGame();
+    }
+  }
+
+  function endGame() {
+    state = 'gameover';
+    if (score > best) {
+      best = score;
+      saveBest(best);
+    }
+    shakeTime = 600;
+    shakeAmt = 16;
+    shareBtn.style.display = 'block';
+  }
+
+  function checkMilestone(s) {
+    [25, 50, 75, 100, 150, 200].forEach(m => {
+      if (s >= m && !milestones.has(m)) {
+        milestones.add(m);
+        addToast('🎯 ' + m + ' POINTS!');
+      }
+    });
+  }
+
+  // Easing
+  function easeOutBack(t) {
+    const c1 = 1.70158, c3 = c1 + 1;
+    return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2);
+  }
+
+  // ── Update ────────────────────────────────────────────────────────
+  function update(dt, now) {
+    if (state !== 'playing') return;
+
+    hueShift = (hueShift + dt * 20) % 360;
+
+    // Spin animation
+    if (isSpinning) {
+      const elapsed = now - spinStart;
+      const t = Math.min(elapsed / ROTATION_DUR, 1);
+      arenaAngle = (targetAngle - Math.PI / 2) + (Math.PI / 2) * easeOutBack(t);
+      if (t >= 1) {
+        arenaAngle = targetAngle;
+        isSpinning = false;
+      }
+    }
+
+    // Shake
+    if (shakeTime > 0) shakeTime -= dt * 1000;
+    if (glowTime > 0) glowTime -= dt * 1000;
+
+    // Spawn
+    spawnTimer += dt * 1000;
+    const interval = Math.max(600, spawnInterval - score * 8);
+    if (spawnTimer >= interval) {
+      spawnTimer = 0;
+      spawnGem();
+      if (score >= 40) spawnGem(arenaSize() * 0.28);
+      if (score >= 80) spawnGem(-arenaSize() * 0.28);
+    }
+
+    const sz = arenaSize();
+    const { x: cx, y: cy } = arenaCenter();
+    const half = sz / 2;
+    const bottom = cy + half;
+    const top = cy - half;
+
+    // Update gems
+    gems.forEach(g => {
+      if (!g.alive) return;
+      g.y += g.speed * dt;
+      g.pulse = (g.pulse + dt * 6) % (Math.PI * 2);
+
+      // Check catch zone: bottom wall
+      if (g.y >= bottom - GEM_SIZE * 0.5) {
+        const bottomColor = wallColor(0); // wall at bottom in screen coords
+        if (g.colorIdx === COLORS.indexOf(bottomColor)) {
+          // Correct catch!
+          const mult = combo >= 10 ? 5 : combo >= 6 ? 3 : combo >= 3 ? 2 : 1;
+          const pts = mult;
+          score += pts;
+          combo++;
+          hueShift += 40;
+          glowTime = 300;
+          burst(g.x, bottom, COLORS[g.colorIdx].h, 20);
+          floatLabel(g.x, bottom - 20, '+' + pts + (mult > 1 ? '×' + mult : ''), COLORS[g.colorIdx].h);
+          checkMilestone(score);
+        } else {
+          // Wrong bucket
+          combo = 0;
+          burst(g.x, bottom, 0, 12);
+          loseLife(g.x, bottom);
+        }
+        g.alive = false;
+      }
+
+      // Escaped top (shouldn't happen but guard)
+      if (g.y < top - GEM_SIZE * 2) g.alive = false;
+    });
+    gems = gems.filter(g => g.alive);
+
+    // Particles
+    particles.forEach(p => {
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.vy += 180 * dt;
+      p.life -= p.decay;
+    });
+    particles = particles.filter(p => p.life > 0);
+
+    // Floaters
+    floaters.forEach(f => {
+      f.y += f.vy;
+      f.life -= f.decay;
+    });
+    floaters = floaters.filter(f => f.life > 0);
+
+    // Toasts
+    toasts.forEach(t => { t.life -= t.decay; });
+    toasts = toasts.filter(t => t.life > 0);
+  }
+
+  // ── Draw helpers ──────────────────────────────────────────────────
+  function pixelColor(h, s, l, a) {
+    return `hsla(${h},${s}%,${l}%,${a !== undefined ? a : 1})`;
+  }
+
+  function drawPixelGem(x, y, size, hue, pulse) {
+    // Pixelated diamond
+    const glow = 0.7 + 0.3 * Math.sin(pulse);
+    ctx.save();
+    ctx.shadowColor = pixelColor(hue, 90, 60);
+    ctx.shadowBlur = 12 * glow;
+    // outer diamond
+    ctx.fillStyle = pixelColor(hue, 90, 55);
+    ctx.beginPath();
+    ctx.moveTo(x, y - size);
+    ctx.lineTo(x + size * 0.7, y);
+    ctx.lineTo(x, y + size);
+    ctx.lineTo(x - size * 0.7, y);
+    ctx.closePath();
+    ctx.fill();
+    // inner highlight
+    ctx.fillStyle = pixelColor(hue, 70, 78, 0.7);
+    ctx.beginPath();
+    ctx.moveTo(x, y - size * 0.55);
+    ctx.lineTo(x + size * 0.35, y - size * 0.1);
+    ctx.lineTo(x, y + size * 0.2);
+    ctx.lineTo(x - size * 0.35, y - size * 0.1);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawHeart(x, y, size, filled) {
+    ctx.save();
+    ctx.fillStyle = filled ? '#ff3355' : '#33334466';
+    ctx.shadowColor = filled ? '#ff3355' : 'transparent';
+    ctx.shadowBlur = filled ? 8 : 0;
+    ctx.beginPath();
+    const s = size;
+    ctx.moveTo(x, y + s * 0.35);
+    ctx.bezierCurveTo(x, y, x - s, y, x - s, y - s * 0.35);
+    ctx.bezierCurveTo(x - s, y - s, x, y - s, x, y - s * 0.35);
+    ctx.bezierCurveTo(x, y - s, x + s, y - s, x + s, y - s * 0.35);
+    ctx.bezierCurveTo(x + s, y, x, y, x, y + s * 0.35);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // ── Draw arena ────────────────────────────────────────────────────
+  function drawArena(now) {
+    const sz = arenaSize();
+    const { x: cx, y: cy } = arenaCenter();
+    const half = sz / 2;
+    const bs = sz * 0.22; // bucket stripe width
+
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate(arenaAngle);
+
+    // Arena background
+    ctx.fillStyle = '#111122';
+    ctx.strokeStyle = '#2a2a4a';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.rect(-half, -half, sz, sz);
+    ctx.fill();
+    ctx.stroke();
+
+    // Grid lines (retro pixel grid)
+    ctx.strokeStyle = 'rgba(100,100,180,0.08)';
+    ctx.lineWidth = 1;
+    const grid = sz / 8;
+    for (let i = 1; i < 8; i++) {
+      ctx.beginPath();
+      ctx.moveTo(-half + grid * i, -half);
+      ctx.lineTo(-half + grid * i, half);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(-half, -half + grid * i);
+      ctx.lineTo(half, -half + grid * i);
+      ctx.stroke();
+    }
+
+    // Bucket walls (4 walls, each with a color stripe on the inner edge)
+    const wallThick = 14;
+    const stripeH = 20;
+    // bottom wall (index 0 = bottom in screen, which is +y in local after rotation)
+    const wallDefs = [
+      { // bottom
+        x: -half, y: half - wallThick,
+        w: sz, h: wallThick,
+        colorIdx: ((bucketOffset) % 4 + 4) % 4,
+      },
+      { // left
+        x: -half, y: -half,
+        w: wallThick, h: sz,
+        colorIdx: ((bucketOffset - 1) % 4 + 4) % 4,
+      },
+      { // top
+        x: -half, y: -half,
+        w: sz, h: wallThick,
+        colorIdx: ((bucketOffset - 2) % 4 + 4) % 4,
+      },
+      { // right
+        x: half - wallThick, y: -half,
+        w: wallThick, h: sz,
+        colorIdx: ((bucketOffset - 3) % 4 + 4) % 4,
+      },
+    ];
+
+    wallDefs.forEach((wd, wi) => {
+      const col = COLORS[wd.colorIdx];
+      const glowing = glowTime > 0 && wi === 0;
+      const alpha = glowing ? 1 : 0.85;
+      ctx.fillStyle = pixelColor(col.h, 80, glowing ? 65 : 45, alpha);
+      if (glowing) {
+        ctx.shadowColor = pixelColor(col.h, 100, 60);
+        ctx.shadowBlur = 20;
+      }
+      ctx.fillRect(wd.x, wd.y, wd.w, wd.h);
+      ctx.shadowBlur = 0;
+
+      // Color label on wall
+      ctx.save();
+      const lx = wd.x + wd.w / 2;
+      const ly = wd.y + wd.h / 2;
+      ctx.translate(lx, ly);
+      if (wi === 1) ctx.rotate(Math.PI / 2);
+      if (wi === 3) ctx.rotate(-Math.PI / 2);
+      ctx.fillStyle = pixelColor(col.h, 30, 90, 0.9);
+      ctx.font = `bold 9px 'Courier New'`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(col.label, 0, 0);
+      ctx.restore();
+    });
+
+    // Arena border glow
+    const glowAlpha = glowTime > 0 ? 0.7 + 0.3 * Math.sin(now * 0.02) : 0.3;
+    ctx.strokeStyle = pixelColor(hueShift, 70, 60, glowAlpha);
+    ctx.lineWidth = 3;
+    ctx.shadowColor = pixelColor(hueShift, 80, 60);
+    ctx.shadowBlur = glowTime > 0 ? 20 : 6;
+    ctx.strokeRect(-half, -half, sz, sz);
+    ctx.shadowBlur = 0;
+
+    ctx.restore();
+  }
+
+  function drawGems() {
+    gems.forEach(g => {
+      const col = COLORS[g.colorIdx];
+      drawPixelGem(g.x, g.y, GEM_SIZE, col.h, g.pulse);
+    });
+  }
+
+  function drawParticles() {
+    particles.forEach(p => {
+      ctx.save();
+      ctx.globalAlpha = p.life;
+      ctx.fillStyle = pixelColor(p.hue, p.sat, p.lit);
+      ctx.shadowColor = pixelColor(p.hue, p.sat, p.lit);
+      ctx.shadowBlur = 6;
+      ctx.fillRect(p.x - p.size / 2, p.y - p.size / 2, p.size, p.size);
+      ctx.restore();
+    });
+  }
+
+  function drawFloaters() {
+    floaters.forEach(f => {
+      ctx.save();
+      ctx.globalAlpha = f.life;
+      ctx.fillStyle = pixelColor(f.hue, 90, 70);
+      ctx.font = `bold 18px 'Courier New'`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.shadowColor = pixelColor(f.hue, 90, 60);
+      ctx.shadowBlur = 10;
+      ctx.fillText(f.text, f.x, f.y);
+      ctx.restore();
+    });
+  }
+
+  function drawHUD() {
+    // Score
+    ctx.save();
+    ctx.fillStyle = '#fff';
+    ctx.font = `bold 28px 'Courier New'`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    ctx.shadowColor = pixelColor(hueShift, 80, 60);
+    ctx.shadowBlur = 12;
+    ctx.fillText(score, W / 2, 18);
+    ctx.shadowBlur = 0;
+
+    // Best
+    ctx.font = `12px 'Courier New'`;
+    ctx.fillStyle = 'rgba(200,200,255,0.6)';
+    ctx.fillText('BEST ' + best, W / 2, 52);
+
+    // Combo
+    if (combo >= 3) {
+      const mult = combo >= 10 ? 5 : combo >= 6 ? 3 : 2;
+      ctx.font = `bold 16px 'Courier New'`;
+      ctx.fillStyle = pixelColor(hueShift + 60, 90, 70);
+      ctx.shadowColor = pixelColor(hueShift + 60, 90, 60);
+      ctx.shadowBlur = 10;
+      ctx.fillText('×' + mult + ' COMBO', W / 2, 70);
+      ctx.shadowBlur = 0;
+    }
+
+    // Lives (hearts)
+    const heartY = H - 50;
+    const heartSpacing = 36;
+    const heartStartX = W / 2 - (LIVES_MAX - 1) * heartSpacing / 2;
+    for (let i = 0; i < LIVES_MAX; i++) {
+      drawHeart(heartStartX + i * heartSpacing, heartY, 11, i < lives);
+    }
+
+    ctx.restore();
+
+    // Toasts
+    toasts.forEach((t, i) => {
+      ctx.save();
+      ctx.globalAlpha = t.life;
+      ctx.fillStyle = pixelColor(hueShift, 90, 75);
+      ctx.font = `bold 20px 'Courier New'`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.shadowColor = pixelColor(hueShift, 90, 60);
+      ctx.shadowBlur = 16;
+      ctx.fillText(t.msg, W / 2, H / 2 - 80 - i * 30);
+      ctx.restore();
+    });
+
+    // Challenge banner
+    if (challengeTarget > 0 && state === 'playing') {
+      const remaining = challengeTarget - score;
+      if (remaining > 0) {
+        ctx.save();
+        ctx.fillStyle = 'rgba(200,150,255,0.7)';
+        ctx.font = `11px 'Courier New'`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'top';
+        ctx.fillText('🎯 BEAT ' + challengeTarget + ' (' + remaining + ' to go)', W / 2, 90);
+        ctx.restore();
+      }
+    }
+  }
+
+  // ── Draw screens ──────────────────────────────────────────────────
+  function drawStart(now) {
+    // Background
+    const grad = ctx.createLinearGradient(0, 0, 0, H);
+    grad.addColorStop(0, '#08080f');
+    grad.addColorStop(1, '#12102a');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, W, H);
+
+    // Floating pixel gems decoration
+    for (let i = 0; i < 6; i++) {
+      const t = (now * 0.0008 + i * 1.1) % 1;
+      const x = W * (0.15 + i * 0.14);
+      const y = H * 0.1 + Math.sin(now * 0.001 + i) * 20;
+      drawPixelGem(x, y, 10, (i * 60 + now * 0.02) % 360, now * 0.003 + i);
+    }
+
+    // Title
+    ctx.save();
+    const titleGrad = ctx.createLinearGradient(W / 2 - 120, 0, W / 2 + 120, 0);
+    titleGrad.addColorStop(0, '#a78bfa');
+    titleGrad.addColorStop(0.5, '#f0abfc');
+    titleGrad.addColorStop(1, '#818cf8');
+    ctx.fillStyle = titleGrad;
+    ctx.font = `bold 44px 'Courier New'`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.shadowColor = '#7c3aed';
+    ctx.shadowBlur = 24;
+    ctx.fillText('RETRO', W / 2, H * 0.28);
+    ctx.fillText('TUMBLE', W / 2, H * 0.28 + 52);
+    ctx.restore();
+
+    // Subtitle
+    ctx.fillStyle = 'rgba(180,180,255,0.7)';
+    ctx.font = `14px 'Courier New'`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('SPIN THE ARENA. CATCH THE GEMS.', W / 2, H * 0.28 + 110);
+
+    // Mini arena preview
+    drawArenaPreview(W / 2, H * 0.55, now);
+
+    // Tap to start pulse
+    const pulse = 0.6 + 0.4 * Math.sin(now * 0.003);
+    ctx.save();
+    ctx.globalAlpha = pulse;
+    ctx.fillStyle = '#e879f9';
+    ctx.font = `bold 18px 'Courier New'`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.shadowColor = '#a855f7';
+    ctx.shadowBlur = 16;
+    ctx.fillText('TAP TO START', W / 2, H * 0.82);
+    ctx.restore();
+
+    // Controls hint
+    ctx.fillStyle = 'rgba(150,150,200,0.5)';
+    ctx.font = `11px 'Courier New'`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('TAP / SPACE = SPIN ARENA 90°', W / 2, H * 0.88);
+
+    // Best score
+    const b = loadBest();
+    if (b > 0) {
+      ctx.fillStyle = 'rgba(200,200,255,0.5)';
+      ctx.font = `12px 'Courier New'`;
+      ctx.fillText('BEST: ' + b, W / 2, H * 0.93);
+    }
+  }
+
+  function drawArenaPreview(cx, cy, now) {
+    const sz = 120;
+    const half = sz / 2;
+    const angle = now * 0.0008;
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate(angle);
+    ctx.fillStyle = '#111122';
+    ctx.strokeStyle = pixelColor(hueShift, 70, 60, 0.8);
+    ctx.lineWidth = 2;
+    ctx.shadowColor = pixelColor(hueShift, 80, 60);
+    ctx.shadowBlur = 10;
+    ctx.fillRect(-half, -half, sz, sz);
+    ctx.strokeRect(-half, -half, sz, sz);
+    COLORS.forEach((col, i) => {
+      const wallSize = 10;
+      let x, y, w, h;
+      if (i === 0) { x = -half; y = half - wallSize; w = sz; h = wallSize; }
+      else if (i === 1) { x = -half; y = -half; w = wallSize; h = sz; }
+      else if (i === 2) { x = -half; y = -half; w = sz; h = wallSize; }
+      else { x = half - wallSize; y = -half; w = wallSize; h = sz; }
+      ctx.fillStyle = pixelColor(col.h, 80, 50, 0.9);
+      ctx.shadowBlur = 0;
+      ctx.fillRect(x, y, w, h);
+    });
+    // Falling gem preview
+    const gemY = -half + 30 + Math.sin(now * 0.003) * 20;
+    ctx.shadowBlur = 0;
+    ctx.restore();
+    ctx.save();
+    ctx.translate(cx, cy);
+    drawPixelGem(0, gemY, 10, (now * 0.05) % 360, now * 0.004);
+    ctx.restore();
+  }
+
+  function drawGameOver(now) {
+    // Dim overlay
+    ctx.fillStyle = 'rgba(5,5,20,0.82)';
+    ctx.fillRect(0, 0, W, H);
+
+    const panelW = Math.min(W - 40, 340);
+    const panelH = 320;
+    const px = W / 2 - panelW / 2;
+    const py = H / 2 - panelH / 2 - 20;
+
+    // Panel
+    ctx.save();
+    ctx.fillStyle = '#0d0d24';
+    ctx.strokeStyle = pixelColor(hueShift, 70, 55, 0.9);
+    ctx.lineWidth = 2;
+    ctx.shadowColor = pixelColor(hueShift, 80, 55);
+    ctx.shadowBlur = 20;
+    roundRect(ctx, px, py, panelW, panelH, 12);
+    ctx.fill();
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+    ctx.restore();
+
+    ctx.save();
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const cx = W / 2, basY = py + 48;
+
+    // GAME OVER
+    ctx.font = `bold 28px 'Courier New'`;
+    ctx.fillStyle = '#ff4466';
+    ctx.shadowColor = '#ff2244';
+    ctx.shadowBlur = 16;
+    ctx.fillText('GAME OVER', cx, basY);
+    ctx.shadowBlur = 0;
+
+    // Score
+    ctx.font = `bold 48px 'Courier New'`;
+    ctx.fillStyle = '#fff';
+    ctx.shadowColor = pixelColor(hueShift, 90, 65);
+    ctx.shadowBlur = 18;
+    ctx.fillText(score, cx, basY + 65);
+    ctx.shadowBlur = 0;
+
+    ctx.font = `14px 'Courier New'`;
+    ctx.fillStyle = 'rgba(180,180,255,0.7)';
+    ctx.fillText('YOUR SCORE', cx, basY + 100);
+
+    // Best
+    ctx.font = `16px 'Courier New'`;
+    ctx.fillStyle = '#a78bfa';
+    ctx.fillText('BEST: ' + best, cx, basY + 130);
+
+    // Gap
+    const gap = best - score;
+    if (gap > 0) {
+      ctx.font = `12px 'Courier New'`;
+      ctx.fillStyle = 'rgba(255,160,100,0.8)';
+      ctx.fillText(gap + ' pts away from your best', cx, basY + 158);
+    } else if (score >= best && score > 0) {
+      ctx.font = `bold 14px 'Courier New'`;
+      ctx.fillStyle = '#fbbf24';
+      ctx.shadowColor = '#f59e0b';
+      ctx.shadowBlur = 10;
+      ctx.fillText('🏆 NEW BEST!', cx, basY + 158);
+      ctx.shadowBlur = 0;
+    }
+
+    // Retry button area
+    const btnY = py + panelH - 60;
+    const btnW = panelW - 40;
+    const btnH = 46;
+    const btnX = px + 20;
+
+    const retryPulse = 0.7 + 0.3 * Math.sin(now * 0.004);
+    ctx.fillStyle = pixelColor(hueShift, 80, 35, retryPulse);
+    ctx.strokeStyle = pixelColor(hueShift, 90, 65, retryPulse);
+    ctx.lineWidth = 2;
+    ctx.shadowColor = pixelColor(hueShift, 80, 60);
+    ctx.shadowBlur = 12;
+    roundRect(ctx, btnX, btnY, btnW, btnH, 8);
+    ctx.fill();
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+
+    ctx.font = `bold 16px 'Courier New'`;
+    ctx.fillStyle = '#fff';
+    ctx.fillText('TAP TO RETRY', cx, btnY + btnH / 2);
+
+    ctx.restore();
+  }
+
+  function roundRect(ctx, x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.lineTo(x + w - r, y);
+    ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+    ctx.lineTo(x + w, y + h - r);
+    ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+    ctx.lineTo(x + r, y + h);
+    ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+    ctx.lineTo(x, y + r);
+    ctx.quadraticCurveTo(x, y, x + r, y);
+    ctx.closePath();
+  }
+
+  // ── Main draw ─────────────────────────────────────────────────────
+  function draw(now) {
+    // Shake offset
+    let sx = 0, sy = 0;
+    if (shakeTime > 0) {
+      sx = (Math.random() - 0.5) * shakeAmt;
+      sy = (Math.random() - 0.5) * shakeAmt;
+      shakeAmt *= 0.88;
+    }
+
+    ctx.save();
+    ctx.translate(sx, sy);
+
+    // Background
+    const bg = ctx.createLinearGradient(0, 0, 0, H);
+    bg.addColorStop(0, '#08080f');
+    bg.addColorStop(1, '#12102a');
+    ctx.fillStyle = bg;
+    ctx.fillRect(-10, -10, W + 20, H + 20);
+
+    if (state === 'start') {
+      ctx.restore();
+      drawStart(now);
+      return;
+    }
+
+    if (state === 'playing' || state === 'gameover') {
+      // Scanline effect (retro)
+      for (let y = 0; y < H; y += 4) {
+        ctx.fillStyle = 'rgba(0,0,0,0.04)';
+        ctx.fillRect(0, y, W, 2);
+      }
+
+      drawArena(now);
+      drawGems();
+      drawParticles();
+      drawFloaters();
+      drawHUD();
+    }
+
+    ctx.restore();
+
+    if (state === 'gameover') {
+      drawGameOver(now);
+    }
+  }
+
+  // ── Game loop ─────────────────────────────────────────────────────
+  let rafId;
+  function loop(now) {
+    const dt = lastTime ? Math.min((now - lastTime) / 1000, 0.05) : 0.016;
+    lastTime = now;
+    update(dt, now);
+    draw(now);
+    rafId = requestAnimationFrame(loop);
+  }
+
+  // ── Input ─────────────────────────────────────────────────────────
+  function handleInput() {
+    if (state === 'start') {
+      state = 'playing';
+      lastTime = null;
+    } else if (state === 'playing') {
+      triggerSpin();
+    } else if (state === 'gameover') {
+      shareBtn.style.display = 'none';
+      initGame();
+      state = 'playing';
+      lastTime = null;
+    }
+  }
+
+  canvas.addEventListener('pointerdown', e => {
+    e.preventDefault();
+    handleInput();
+  });
+
+  document.addEventListener('keydown', e => {
+    if (e.code === 'Space' || e.code === 'Enter') {
+      e.preventDefault();
+      handleInput();
+    }
+  });
+
+  // Share button
+  shareBtn.addEventListener('click', e => {
+    e.stopPropagation();
+    const url = `${location.origin}${location.pathname}?target=${score}`;
+    const text = `I scored ${score} in Retro Tumble! Can you beat me? 🎮`;
+    if (navigator.share) {
+      navigator.share({ title: 'Retro Tumble', text, url }).catch(() => {});
+    } else {
+      navigator.clipboard?.writeText(text + '\n' + url).then(() => {
+        shareBtn.textContent = '✓ COPIED!';
+        setTimeout(() => { shareBtn.textContent = '⬆ SHARE SCORE'; }, 2000);
+      });
+    }
+  });
+
+  // ── Boot ──────────────────────────────────────────────────────────
+  initGame();
+  state = 'start';
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
